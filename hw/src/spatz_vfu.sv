@@ -247,6 +247,14 @@ module spatz_vfu
   logic [$clog2(NrWordsPerVector*8):0] word_idx_d, word_idx_q;
   `FF(word_idx_q, word_idx_d, '0)
 
+  // All the results of the current VRF word in the FUs are ready
+  logic fu_word_complete;
+  assign fu_word_complete = &(result_valid | ~pending_results);
+
+  // No older instruction still has an operation or a result in the FUs
+  logic vfu_drained;
+  assign vfu_drained = !is_fpu_busy && !is_ipu_busy && !(|result_valid);
+
   always_comb begin: control_proc
     // Maintain state
     vl_d              = vl_q;
@@ -331,11 +339,12 @@ module spatz_vfu
     // the result is accepted, so without it an unconsumed result re-emits a
     // response every stalled cycle (duplicate GPR writeback, repeated
     // scoreboard clear).
-    if ((result_tag.last && &(result_valid | ~pending_results) && result_ready && (reduction_state_q inside {Reduction_NormalExecution, Reduction_Wait} || ! result_tag.reduction)) || reduction_done) begin
-      vfu_rsp_o.id      = result_tag.id;
+    if ((result_tag.last && fu_word_complete && result_ready && (reduction_state_q inside {Reduction_NormalExecution, Reduction_Wait} || ! result_tag.reduction)) || reduction_done) begin
+      // On reduction_done the retiring op is spatz_req, and a reduction emits a vector response
+      vfu_rsp_o.id      = reduction_done ? spatz_req.id : result_tag.id;
       vfu_rsp_o.rd      = result_tag.vd_addr[GPRWidth-1:0];
-      vfu_rsp_o.wb      = result_tag.wb;
-      vfu_rsp_o.result  = result_tag.wb ? scalar_result : '0;
+      vfu_rsp_o.wb      = result_tag.wb && !reduction_done;
+      vfu_rsp_o.result  = (result_tag.wb && !reduction_done) ? scalar_result : '0;
       vfu_rsp_valid_o   = 1'b1;
     end
   end: control_proc
@@ -887,18 +896,18 @@ module spatz_vfu
 
         // Do we have a new reduction instruction?
         if (spatz_req_valid && !running_q[spatz_req.id] && spatz_req.op_arith.is_reduction)
-          reduction_state_d = (!spatz_req.op_arith.vm) ? Reduction_Read_V0_t : is_fpu_busy ? Reduction_Wait : Reduction_Init;
+          reduction_state_d = (!spatz_req.op_arith.vm) ? Reduction_Read_V0_t : !vfu_drained ? Reduction_Wait : Reduction_Init;
       end
 
       Reduction_Wait: begin
         // Non-reduction results drain via the default normal_result_ready.
-        if (!is_fpu_busy)
+        if (vfu_drained)
           reduction_state_d = Reduction_Init;
       end
 
       Reduction_Read_V0_t:begin
         if(reduction_v0_t_is_ready)
-          if (!is_fpu_busy)
+          if (vfu_drained)
             reduction_state_d = Reduction_Init;
           else reduction_state_d = Reduction_Wait;
         else reduction_state_d = Reduction_Read_V0_t;
