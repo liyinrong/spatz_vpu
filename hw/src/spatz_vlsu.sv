@@ -439,6 +439,11 @@ module spatz_vlsu
   //  Memory request  //
   //////////////////////
 
+  // Signal when a new instruction starts in the memory stage
+  logic mem_insn_start;
+  // Signal when a new instruction starts in the VRF/commit stage
+  logic commit_insn_start;
+
   // Is the memory operation valid and are we at the last one?
   logic [NrMemPorts-1:0] mem_operation_valid, mem_idx_vrf_fetch_pending;
   logic [NrMemPorts-1:0] mem_operation_last;
@@ -452,10 +457,12 @@ module spatz_vlsu
   vlen_t [NrMemPorts-1:0] mem_counter_d;
   vlen_t [NrMemPorts-1:0] mem_counter_q;
   logic  [NrMemPorts-1:0] mem_port_finished_q;
+  vlen_t [NrMemPorts-1:0] active_mem_counter;
 
   vlen_t [NrMemPorts-1:0] mem_idx_counter_delta;
   vlen_t [NrMemPorts-1:0] mem_idx_counter_d;
   vlen_t [NrMemPorts-1:0] mem_idx_counter_q;
+
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counters
     delta_counter #(
@@ -488,8 +495,12 @@ module spatz_vlsu
       .overflow_o(/* Unused */               )
     );
 
-    assign mem_port_finished_q[port] = mem_spatz_req_valid && (mem_counter_q[port] == mem_counter_max[port]);
+    assign active_mem_counter[port] = mem_insn_start ? mem_counter_d[port] : mem_counter_q[port];
+    assign mem_port_finished_q[port] = mem_spatz_req_valid && (active_mem_counter[port] == mem_counter_max[port]);
   end: gen_mem_counters
+
+  // Did we finish an instruction?
+  logic vlsu_finished_req;
 
   // Did the current instruction finished the memory requests?
   logic [NrParallelInstructions-1:0] mem_insn_finished_q, mem_insn_finished_d;
@@ -577,22 +588,30 @@ module spatz_vlsu
     commit_insn_push = 1'b0;
 
     // Did we start a new instruction?
-    if (mem_spatz_req_valid && !mem_insn_pending_q[mem_spatz_req.id] && !commit_insn_full) begin
+    if (mem_insn_start) begin
       mem_insn_pending_d[mem_spatz_req.id] = 1'b1;
       commit_insn_push                     = 1'b1;
     end
 
     // Did an instruction finished its requests?
-    if (&mem_port_finished_q & !write_pending) begin
+    if (&mem_port_finished_q & !write_pending & !mem_insn_start) begin
       mem_insn_finished_d[mem_spatz_req.id] = 1'b1;
       mem_spatz_req_ready                   = 1'b1;
     end
+
     // Did we acknowledge the end of an instruction?
     if (vlsu_rsp_valid_o) begin
       mem_insn_finished_d[vlsu_rsp_o.id] = 1'b0;
       mem_insn_pending_d[vlsu_rsp_o.id]  = 1'b0;
+    end else if (vlsu_finished_req && !commit_insn_q.is_load && commit_insn_q.vl == '0) begin
+      // Clear pending ID in VLSU without responding to the Controller
+      mem_insn_finished_d[commit_insn_q.id] = 1'b0;
+      mem_insn_pending_d[commit_insn_q.id]  = 1'b0;
     end
   end
+
+  // Signal when a new instruction starts in the memory stage
+  assign mem_insn_start = mem_spatz_req_valid && !mem_insn_pending_q[mem_spatz_req.id] && !commit_insn_full;
 
   // For each FU that we have, count how many elements we have already loaded/stored.
   // Multiple counters are necessary for the case where not every single FU will
@@ -603,6 +622,7 @@ module spatz_vlsu
   vlen_t [N_FU-1:0]       commit_counter_delta;
   vlen_t [N_FU-1:0]       commit_counter_d;
   vlen_t [N_FU-1:0]       commit_counter_q;
+  vlen_t [N_FU-1:0]       active_commit_counter;
   logic  [NrMemPorts-1:0] commit_finished_q;
   logic  [NrMemPorts-1:0] commit_finished_d;
 
@@ -622,8 +642,9 @@ module spatz_vlsu
       .overflow_o(/* Unused */            )
     );
 
-    assign commit_finished_q[fu] = commit_insn_valid && (commit_counter_q[fu] == commit_counter_max[fu]);
-    assign commit_finished_d[fu] = commit_insn_valid && ((commit_counter_q[fu] + commit_counter_delta[fu]) == commit_counter_max[fu]);
+    assign active_commit_counter[fu] = commit_insn_start ? commit_counter_d[fu] : commit_counter_q[fu];
+    assign commit_finished_q[fu] = commit_insn_valid && (active_commit_counter[fu] == commit_counter_max[fu]);
+    assign commit_finished_d[fu] = commit_insn_valid && ((active_commit_counter[fu] + commit_counter_delta[fu]) == commit_counter_max[fu]);
   end: gen_vreg_counters
 
   ////////////////////////
@@ -650,7 +671,10 @@ module spatz_vlsu
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_req_addr
     logic [31:0] addr;
     logic [31:0] stride;
+    logic [31:0] vrf_byte_index;
+    logic [31:0] intra_element_offset;
     logic [31:0] offset;
+    logic [31:0] mem_base_addr;
 
     logic [idx_width(N_FU*ELENB)-1:0] word_index;
 
@@ -679,28 +703,47 @@ module spatz_vlsu
       addr = '0;
       stride ='0;
       offset ='0;
-      stride = mem_is_strided ? mem_spatz_req.rs2 >> mem_spatz_req.vtype.vsew : 'd1;
+
+      // Calculate the raw byte index in the VRF
+      if (mem_use_port0_burst && (port == 0)) begin
+        // In burst mode port 0 counts the WHOLE transfer, so its address walks
+        // linearly. The interleaved form below spreads a per-port counter across the
+        // lanes; applying it here would scale the offset by NrMemPorts and every burst
+        // after the first would address the wrong words.
+        vrf_byte_index = active_mem_counter[port];
+      end else begin
+        // Default Spatz multi-port parallel calculation
+        vrf_byte_index = ({active_mem_counter[port][$bits(vlen_t)-1:MAXEW] << $clog2(NrMemPorts), active_mem_counter[port][int'(MAXEW)-1:0]} + (port << MAXEW));
+      end
+      // Extract the intra-element offset
+      intra_element_offset = vrf_byte_index & ((1 << mem_spatz_req.vtype.vsew) - 1);
+
+      mem_base_addr = mem_spatz_req.rs1;
+
+      // Determine the byte stride between elements
+      if (mem_is_strided) begin
+        // Strided elements are separated by the stride in rs2
+        stride = $signed(mem_spatz_req.rs2);
+      end else begin
+        // Plain unit-stride
+        stride = 32'd1 << mem_spatz_req.vtype.vsew;
+      end
 
       if (mem_is_indexed) begin
         // offset within the currently fetched word
         word_index = idx_gbyte[idx_width(N_FU*ELENB)-1:0];
         unique case (mem_spatz_req.op_mem.ew)
-          EW_8 : offset   = $signed(vrf_rdata_i[1][8 * word_index +: 8]);
-          EW_16: offset   = $signed(vrf_rdata_i[1][8 * word_index +: 16]);
-          default: offset = $signed(vrf_rdata_i[1][8 * word_index +: 32]);
+          EW_8 : offset   = vrf_rdata_i[1][8 * word_index +: 8];
+          EW_16: offset   = vrf_rdata_i[1][8 * word_index +: 16];
+          default: offset = vrf_rdata_i[1][8 * word_index +: 32];
         endcase
+        offset += intra_element_offset;
       end else begin
-        // In burst mode port 0 counts the WHOLE transfer, so its address walks
-        // linearly. The interleaved form below spreads a per-port counter across the
-        // lanes; applying it here would scale the offset by NrMemPorts and every burst
-        // after the first would address the wrong words.
-        if (mem_use_port0_burst && (port == 0))
-          offset = mem_counter_q[port] * stride;
-        else
-          offset = ({mem_counter_q[port][$bits(vlen_t)-1:MAXEW] << $clog2(NrMemPorts), mem_counter_q[port][int'(MAXEW)-1:0]} + (port << MAXEW)) * stride;
+        // Right-shift by vsew to get the element index, then multiply by the byte stride
+        offset = $signed(vrf_byte_index >> mem_spatz_req.vtype.vsew) * $signed(stride) + $signed(intra_element_offset);
       end
 
-      addr                      = mem_spatz_req.rs1 + offset;
+      addr                      = mem_base_addr + offset;
       mem_req_addr[port]        = (addr >> MAXEW) << MAXEW;
       mem_req_addr_offset[port] = addr[int'(MAXEW)-1:0];
     end
@@ -734,9 +777,6 @@ module spatz_vlsu
   // Are we busy?
   logic busy_q, busy_d;
   `FF(busy_q, busy_d, 1'b0)
-
-  // Did we finish an instruction?
-  logic vlsu_finished_req;
 
   // A store is architecturally complete only after all of its writes are
   // acknowledged. The count is global to the ordered VLSU commit queue, so
@@ -979,7 +1019,7 @@ module spatz_vlsu
 
   // Ack when the vector store finishes, or when the load's coalesced write commits to the VRF
   assign vlsu_rsp_o       = coalesce_q.rsp_valid && coalesce_commit ? coalesce_q.rsp : '{id: commit_insn_q.id, default: '0};
-  assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i   : vlsu_finished_req && !commit_insn_q.is_load;
+  assign vlsu_rsp_valid_o = coalesce_q.rsp_valid && coalesce_commit ? vrf_wvalid_i : vlsu_finished_req && ( (commit_insn_q.is_load && commit_insn_q.vl == '0) || (!commit_insn_q.is_load && commit_insn_q.vl != '0) );
 
   always_comb begin : coalesce_proc
     coalesce_d       = coalesce_q;
@@ -1092,12 +1132,15 @@ module spatz_vlsu
   // Counters //
   //////////////
 
+  // Signal when a new instruction starts in the VRF/commit stage
+  assign commit_insn_start = commit_insn_valid && !busy_q;
+
   // Do we need to catch up to reach element idx parity? (Because of non-zero vstart)
   vlen_t vreg_start_0;
   assign vreg_start_0 = vlen_t'(commit_insn_q.vstart[$clog2(ELENB)-1:0]);
   logic [N_FU-1:0] catchup;
   for (genvar i = 0; i < N_FU; i++) begin: gen_catchup
-    assign catchup[i] = (commit_counter_q[i] < vreg_start_0) & (commit_counter_max[i] != commit_counter_q[i]);
+    assign catchup[i] = (active_commit_counter[i] < vreg_start_0) & (commit_counter_max[i] != active_commit_counter[i]);
   end: gen_catchup
 
   for (genvar fu = 0; fu < N_FU; fu++) begin: gen_vreg_counter_proc
@@ -1105,8 +1148,10 @@ module spatz_vlsu
     vlen_t max_elements;
 
     always_comb begin
+
       // Default value
       max_elements = (commit_insn_q.vl >> $clog2(N_FU*ELENB)) << $clog2(ELENB);
+      commit_counter_en[fu] = commit_operation_valid[fu] && (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) || (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] && (!mem_is_indexed || vrf_rvalid_i[1]));
 
       // Full transfer
       if (commit_insn_q.vl[$clog2(ELENB) +: $clog2(N_FU)] > fu)
@@ -1114,21 +1159,21 @@ module spatz_vlsu
       else if (commit_insn_q.vl[$clog2(N_FU*ELENB)-1:$clog2(ELENB)] == fu)
         max_elements += commit_insn_q.vl[$clog2(ELENB)-1:0];
 
-      commit_counter_load[fu] = commit_insn_pop;
+      // reset commit counter for the next instruction
+      commit_counter_load[fu] = commit_insn_start;
       commit_counter_d[fu]    = (commit_insn_q.vstart >> $clog2(N_FU*ELENB)) << $clog2(ELENB);
       if (commit_insn_q.vstart[$clog2(N_FU*ELENB)-1:$clog2(ELENB)] > fu)
         commit_counter_d[fu] += ELENB;
       else if (commit_insn_q.vstart[idx_width(N_FU*ELENB)-1:$clog2(ELENB)] == fu)
         commit_counter_d[fu] += commit_insn_q.vstart[$clog2(ELENB)-1:0];
-      commit_operation_valid[fu] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore)&& commit_insn_valid && (commit_counter_q[fu] != max_elements) && (catchup[fu] || (!catchup[fu] && ~|catchup));
-      commit_operation_last[fu]  = commit_operation_valid[fu] && ((max_elements - commit_counter_q[fu]) <= (commit_is_single_element_operation ? commit_single_element_size : ELENB));
-      commit_counter_delta[fu]   = !commit_operation_valid[fu] ? vlen_t'('d0) : commit_is_single_element_operation ? vlen_t'(commit_single_element_size) : commit_operation_last[fu] ? (max_elements - commit_counter_q[fu]) : vlen_t'(ELENB);
-      commit_counter_en[fu]      = commit_operation_valid[fu] && (commit_insn_q.is_load && vrf_req_valid_d && vrf_req_ready_d) || (!commit_insn_q.is_load && vrf_rvalid_i[0] && vrf_re_o[0] && (!mem_is_indexed || vrf_rvalid_i[1]));
+      commit_operation_valid[fu] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) && commit_insn_valid && !commit_insn_start && (active_commit_counter[fu] != max_elements) && (catchup[fu] || (!catchup[fu] && ~|catchup));
+      commit_operation_last[fu]  = commit_operation_valid[fu] && ((max_elements - active_commit_counter[fu]) <= (commit_is_single_element_operation ? commit_single_element_size : ELENB));
+      commit_counter_delta[fu]   = !commit_operation_valid[fu] ? vlen_t'('d0) : commit_is_single_element_operation ? vlen_t'(commit_single_element_size) : commit_operation_last[fu] ? (max_elements - active_commit_counter[fu]) : vlen_t'(ELENB);
       commit_counter_max[fu]     = max_elements;
     end
   end
 
-  assign vd_elem_id = (commit_counter_q[0] > vreg_start_0) ? commit_counter_q[0] >> $clog2(ELENB) : commit_counter_q[N_FU-1] >> $clog2(ELENB);
+  assign vd_elem_id = active_commit_counter[N_FU-1] >> $clog2(ELENB);
 
 
   for (genvar port = 0; port < NrMemPorts; port++) begin: gen_mem_counter_proc
@@ -1136,21 +1181,23 @@ module spatz_vlsu
     vlen_t max_elements, max_idx_elements;
 
     always_comb begin
-      // Default value. In burst mode port 0 owns the whole transfer and the other
-      // ports own none of it: the beats are distributed on the way back, not on the
-      // way out, so only port 0 counts requests.
-      if (mem_use_port0_burst)
+      mem_counter_en[port] = spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
+
+      if (mem_use_port0_burst) begin
+        // In burst mode port 0 owns the whole transfer and the other ports own none of
+        // it: the beats are distributed on the way back, not on the way out, so only
+        // port 0 counts requests.
         max_elements = (port == 0) ? mem_spatz_req.vl : '0;
-      else begin
+      end else if (NrMemPorts == 1) begin
+        max_elements = mem_spatz_req.vl;
+      end else begin
+        // Default value
         max_elements = (mem_spatz_req.vl >> $clog2(NrMemPorts*MemDataWidthB)) << $clog2(MemDataWidthB);
 
-        if (NrMemPorts == 1)
-          max_elements = mem_spatz_req.vl;
-        else
-          if (mem_spatz_req.vl[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] > port)
-            max_elements += MemDataWidthB;
-          else if (mem_spatz_req.vl[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] == port)
-            max_elements += mem_spatz_req.vl[$clog2(MemDataWidthB)-1:0];
+        if (mem_spatz_req.vl[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] > port)
+          max_elements += MemDataWidthB;
+        else if (mem_spatz_req.vl[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] == port)
+          max_elements += mem_spatz_req.vl[$clog2(MemDataWidthB)-1:0];
       end
       mem_max_elements[port]    = max_elements;
       // In burst mode the lanes are deliberately unequal (port 0 owns everything) and
@@ -1165,7 +1212,7 @@ module spatz_vlsu
                                              round_up_word(mem_max_elements[port]));
 
       // How much of this port's share is still outstanding, in bytes and in whole words.
-      mem_remaining_bytes[port] = max_elements - mem_counter_q[port];
+      mem_remaining_bytes[port] = max_elements - active_mem_counter[port];
       mem_remaining_words[port] = mem_remaining_bytes[port] >> $clog2(MemDataWidthB);
 
       // A burst carries as many words as remain, capped at the configured maximum. A
@@ -1188,13 +1235,14 @@ module spatz_vlsu
       // While allocating, the request length is the burst that was reserved for.
       burst_len_issue[port] = burst_alloc_q[port] ? burst_total_q : burst_len_calc[port];
 
-      mem_operation_valid[port] = mem_spatz_req_valid && (max_elements != mem_counter_q[port]);
+      mem_operation_valid[port] = mem_spatz_req_valid && !mem_insn_start && (max_elements != active_mem_counter[port]);
       mem_operation_last[port]  = mem_operation_valid[port] &&
-                                  ((max_elements - mem_counter_q[port]) <=
+                                  ((max_elements - active_mem_counter[port]) <=
                                    (mem_is_single_element_operation ? mem_single_element_size :
                                     (burst_use[port] ? (burst_len_issue[port] * MemDataWidthB)
                                                      : MemDataWidthB)));
-      mem_counter_load[port]    = mem_spatz_req_ready;
+      // reset mem counter for the next instruction
+      mem_counter_load[port]    = mem_insn_start;
       mem_counter_d[port]       = (mem_spatz_req.vstart >> $clog2(NrMemPorts*MemDataWidthB)) << $clog2(MemDataWidthB);
       if (NrMemPorts == 1)
         mem_counter_d[port] = mem_spatz_req.vstart;
@@ -1203,13 +1251,15 @@ module spatz_vlsu
           mem_counter_d[port] += MemDataWidthB;
         else if (mem_spatz_req.vstart[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] == port)
           mem_counter_d[port] += mem_spatz_req.vstart[$clog2(MemDataWidthB)-1:0];
+
       mem_counter_delta[port] = !mem_operation_valid[port] ? 'd0 :
                                 mem_is_single_element_operation ? mem_single_element_size :
-                                mem_operation_last[port] ? (max_elements - mem_counter_q[port]) :
+                                mem_operation_last[port] ? (max_elements - active_mem_counter[port]) :
                                 burst_use[port] ? (burst_len_issue[port] * MemDataWidthB) :
                                 MemDataWidthB;
-      mem_counter_en[port]    = spatz_mem_req_ready[port] && spatz_mem_req_valid[port];
-      mem_counter_max[port]   = max_elements;
+      mem_idx_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_idx_single_element_size;
+
+      mem_counter_max[port] = max_elements;
 
       // Index counter
 
@@ -1224,11 +1274,8 @@ module spatz_vlsu
       // This signal is used to decide if we need to fetch next index or not
 
       max_idx_elements = (max_elements >> mem_spatz_req.vtype.vsew) << mem_spatz_req.op_mem.ew;
-
-      mem_idx_vrf_fetch_pending[port] = mem_spatz_req_valid && (max_idx_elements != mem_idx_counter_q[port]);
-
+      mem_idx_vrf_fetch_pending[port] = mem_spatz_req_valid && !mem_insn_start && (max_idx_elements != mem_idx_counter_q[port]);
       mem_idx_counter_d[port]     = mem_counter_d[port];
-      mem_idx_counter_delta[port] = !mem_operation_valid[port] ? 'd0 : mem_idx_single_element_size;
     end
   end
 
@@ -1372,18 +1419,14 @@ module spatz_vlsu
     end
   end
 
-  vlen_t commit_counter_sum,mem_counter_sum;
-  vlen_t commit_slice_base, mem_slice_base;
+  vlen_t [NrMemPorts-1:0] mem_slice_base;
+  vlen_t [NrMemPorts-1:0] commit_slice_base;
 
   always_comb begin
-     commit_counter_sum = '0;
-     mem_counter_sum = '0;
     for (int unsigned port = 0; port < NrMemPorts; port++) begin
-      commit_counter_sum += commit_counter_q[port];
-      mem_counter_sum += mem_counter_q[port];
+      mem_slice_base[port] = (active_mem_counter[port] >> $clog2(ELENB)) * VRFWordBWidth;
+      commit_slice_base[port] = (active_commit_counter[port] >> $clog2(ELENB)) * VRFWordBWidth;
     end
-    commit_slice_base = (commit_counter_sum >> $clog2(VRFWordBWidth)) << $clog2(VRFWordBWidth);
-    mem_slice_base    = (mem_counter_sum    >> $clog2(VRFWordBWidth)) << $clog2(VRFWordBWidth);
   end
 
 
@@ -1404,7 +1447,7 @@ module spatz_vlsu
 
   always_comb begin
     for (int port = 0; port < NrMemPorts; port++) begin
-      vm_wbe_store[port] = commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base + port*ELENB +: ELENB];
+      vm_wbe_store[port] = commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base[port] + port*ELENB +: ELENB];
     end
   end
 
@@ -1434,6 +1477,7 @@ module spatz_vlsu
 
     // Propagate request ID
     vrf_req_d.rsp.id    = commit_insn_q.id;
+
     vrf_req_d.rsp_valid = commit_insn_valid && &commit_finished_d && mem_insn_finished_d[commit_insn_q.id];
 
     // Request indexes
@@ -1499,14 +1543,14 @@ module spatz_vlsu
           // Shift data to correct position if we have a strided memory access
           if (commit_insn_q.is_strided || commit_insn_q.is_indexed)
             if (MAXEW == EW_32)
-              unique case (commit_counter_q[port][1:0])
+              unique case (active_commit_counter[port][1:0])
                 2'b01: data   = {data[23:0], data[31:24]};
                 2'b10: data   = {data[15:0], data[31:16]};
                 2'b11: data   = {data[7:0], data[31:8]};
                 default: data = data;
               endcase
             else
-              unique case (commit_counter_q[port][2:0])
+              unique case (active_commit_counter[port][2:0])
                 3'b001: data  = {data[55:0], data[63:56]};
                 3'b010: data  = {data[47:0], data[63:48]};
                 3'b011: data  = {data[39:0], data[63:40]};
@@ -1516,12 +1560,13 @@ module spatz_vlsu
                 3'b111: data  = {data[7:0], data[63:8]};
                 default: data = data;
               endcase
+
           vrf_req_d.wdata[ELEN*port +: ELEN] = data;
 
           // Create write byte enable mask for register file
           if (commit_counter_en[port])
             if (commit_is_single_element_operation) begin
-              automatic logic [$clog2(ELENB)-1:0] shift = commit_counter_q[port][$clog2(ELENB)-1:0];
+              automatic logic [$clog2(ELENB)-1:0] shift = active_commit_counter[port][$clog2(ELENB)-1:0];
               automatic logic [ELENB-1:0] mask          = '1;
               case (commit_insn_q.vsew)
                 EW_8 : mask   = 1;
@@ -1531,13 +1576,14 @@ module spatz_vlsu
               endcase
 
               load_wbe[ELENB*port +: ELENB] = (mask << shift);
-              vm_wbe = vm_masking[commit_slice_base +: VRFWordBWidth];
+
+              vm_wbe = vm_masking[commit_slice_base[port] +: VRFWordBWidth];
               vrf_req_d.wbe = load_wbe & vm_wbe;
             end
             else begin
               for (int unsigned k = 0; k < ELENB; k++) begin
                 load_wbe[ELENB*port+k] = (k < commit_counter_delta[port]);
-                vrf_req_d.wbe = load_wbe & (commit_insn_q.vm ? {VRFWordBWidth{1'b1}} : vm_masking[commit_slice_base +: VRFWordBWidth]);
+                vrf_req_d.wbe = load_wbe & (commit_insn_q.vm ? {VRFWordBWidth{1'b1}} : vm_masking[commit_slice_base[port] +: VRFWordBWidth]);
               end
             end
         end
@@ -1639,6 +1685,7 @@ module spatz_vlsu
 
       for (int unsigned port = 0; port < NrMemPorts; port++) begin
         vm_strb[port] = vm_wbe_store[port];
+
         // Read element from buffer and execute memory request
         // A dummy head is not store data: discard it before issuing.
         if (mem_operation_valid[port] && !rob_dhead[port]) begin
@@ -1647,7 +1694,7 @@ module spatz_vlsu
           // Shift data to lsb if we have a strided or indexed memory access
           if (mem_is_strided || mem_is_indexed)
             if (MAXEW == EW_32)
-              unique case (mem_counter_q[port][1:0])
+              unique case (active_mem_counter[port][1:0])
                 2'b01: begin
                   data          = {data[7:0], data[31:8]};
                   vm_strb[port] = {vm_wbe_store[port][0],   vm_wbe_store[port][3:1]};
@@ -1664,7 +1711,7 @@ module spatz_vlsu
               endcase
             else
               // Shift vm_masking along with data
-              unique case (mem_counter_q[port][2:0])
+              unique case (active_mem_counter[port][2:0])
                 3'b001: begin
                   data = {data[7:0], data[63:8]};
                   vm_strb[port] = {vm_wbe_store[port][0],vm_wbe_store[port][7:1]};
@@ -1757,7 +1804,7 @@ module spatz_vlsu
 
           // Create byte enable signal for memory request
           if (mem_is_single_element_operation) begin
-            automatic logic [$clog2(ELENB)-1:0] shift = (mem_is_strided || mem_is_indexed) ? mem_req_addr_offset[port] : mem_counter_q[port][$clog2(ELENB)-1:0] + commit_insn_q.rs1[int'(MAXEW)-1:0];
+            automatic logic [$clog2(ELENB)-1:0] shift = (mem_is_strided || mem_is_indexed) ? mem_req_addr_offset[port] : active_mem_counter[port][$clog2(ELENB)-1:0] + commit_insn_q.rs1[int'(MAXEW)-1:0];
             automatic logic [MemDataWidthB-1:0] mask  = '1;
             case (mem_spatz_req.vtype.vsew)
               EW_8 : mask   = 1;
@@ -1765,14 +1812,16 @@ module spatz_vlsu
               EW_32: mask   = 15;
               default: mask = '1;
             endcase
+
             store_strb[port] = mask << shift;
+
             mem_req_strb[port] = store_strb[port] & vm_strb[port];
           end
           else begin
             for (int unsigned k = 0; k < ELENB; k++) begin
               store_strb[port][k] = k < mem_counter_delta[port];
             end
-            mem_req_strb[port] = store_strb[port] & (commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base + port*ELENB +: ELENB]);
+            mem_req_strb[port] = store_strb[port] & (commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base[port] + port*ELENB +: ELENB]);
           end
         end else begin
           // Clear empty buffer id requests, and a dummy head (see above)
@@ -1926,7 +1975,7 @@ module spatz_vlsu
     assign spatz_mem_req[port].data  = mem_req_data[port];
     assign spatz_mem_req[port].strb  = mem_req_strb[port];
     assign spatz_mem_req[port].user  = '0;
-    assign spatz_mem_req_valid[port] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore)&&(mem_req_svalid[port] || mem_req_lvalid[port]);
+    assign spatz_mem_req_valid[port] = (state_q == VLSU_RunningLoad || state_q == VLSU_RunningStore) && (mem_req_svalid[port] || mem_req_lvalid[port]);
 `endif
   end
 
