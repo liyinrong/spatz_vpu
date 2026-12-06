@@ -524,10 +524,29 @@ package spatz_pkg;
     widen_fp32_to_fp64.mantissa = {operand.mantissa, 29'b0};
   endfunction
 
+  // Exact FP16 -> FP32 widening. Exponent field 0 (zero, subnormal) and 31 (Inf, NaN)
+  // must not be rebiased like a normal number.
   function automatic spatz_fp32_t widen_fp16_to_fp32(spatz_fp16_t operand);
-    widen_fp16_to_fp32.sign     = operand.sign;
-    widen_fp16_to_fp32.exponent = int'(operand.exponent - 15) + 127;
-    widen_fp16_to_fp32.mantissa = {operand.mantissa, 13'b0};
+    automatic logic [3:0] lz = '0;
+    widen_fp16_to_fp32.sign = operand.sign;
+    if (operand.exponent == '1) begin
+      // Inf and NaN keep their class; the NaN payload moves to the top
+      widen_fp16_to_fp32.exponent = '1;
+      widen_fp16_to_fp32.mantissa = {operand.mantissa, 13'b0};
+    end else if (operand.exponent != '0) begin
+      // Normal
+      widen_fp16_to_fp32.exponent = int'(operand.exponent - 15) + 127;
+      widen_fp16_to_fp32.mantissa = {operand.mantissa, 13'b0};
+    end else if (operand.mantissa == '0) begin
+      // Signed zero
+      widen_fp16_to_fp32.exponent = '0;
+      widen_fp16_to_fp32.mantissa = '0;
+    end else begin
+      // Subnormal: normal in FP32. lz = leading zeros of the 10-bit mantissa
+      for (int i = 0; i < 10; i++) if (operand.mantissa[i]) lz = 4'(9 - i);
+      widen_fp16_to_fp32.exponent = 8'(112 - lz);
+      widen_fp16_to_fp32.mantissa = {10'(operand.mantissa << (lz + 1)), 13'b0};
+    end
   endfunction
 
   function automatic spatz_fp16_t widen_fp8_to_fp16(spatz_fp8_t operand);
