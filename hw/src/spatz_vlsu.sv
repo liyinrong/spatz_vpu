@@ -217,7 +217,12 @@ module spatz_vlsu
       // vstart must be zero: a word's lane is its element index mod NrMemPorts counted
       // from rs1, and the reply path derives the lane as beat index mod NrMemPorts.
       // Those agree only when the burst starts on a multiple of NrMemPorts.
-      (mem_spatz_req.vstart == '0);
+      (mem_spatz_req.vstart == '0) &&
+      // A partial last word goes out on port 0's word path, so its beat lands in lane 0's
+      // buffer, while the commit takes each VRF word lane from its own buffer. Burst only
+      // when there is no partial last word or it is lane 0's (vl in bytes, as above).
+      ((mem_spatz_req.vl[$clog2(MemDataWidthB)-1:0] == '0) ||
+       (mem_spatz_req.vl[$clog2(MemDataWidthB) +: $clog2(NrMemPorts)] == '0));
   assign mem_use_port0_burst    = use_port0_burst_req;
   assign commit_use_port0_burst = commit_insn_q.use_port0_burst;
   // In burst mode only port 0 issues; the others take no request of their own.
@@ -322,6 +327,10 @@ module spatz_vlsu
   logic  [NrMemPorts-1:0] rob_req_id;
   logic  [NrMemPorts-1:0] rob_req_dummy;
   logic  [NrMemPorts-1:0] rob_dummy;
+  // A dummy id carries no data: a valid dummy head is discarded, never consumed.
+  logic  [NrMemPorts-1:0] rob_dhead, rob_dvalid;
+  assign rob_dhead  = rob_rvalid & rob_dummy;
+  assign rob_dvalid = rob_rvalid & ~rob_dummy;
   logic  [NrMemPorts-1:0] rob_id_valid;
   logic  [NrMemPorts-1:0] rob_req_block;
   logic  [NrMemPorts-1:0] rob_blk_req;
@@ -845,6 +854,11 @@ module spatz_vlsu
   logic [idx_width(ELENB+1)-1:0]                 pad_step;
   logic [NrMemPorts-1:0]                         pad_fire;
 
+  // Round a lane's byte share up to whole words: a partial word is still one request.
+  function automatic vlen_t round_up_word(vlen_t bytes);
+    return ((bytes + vlen_t'(MemDataWidthB - 1)) >> $clog2(MemDataWidthB)) << $clog2(MemDataWidthB);
+  endfunction
+
   // The shortfall is counted down in the units the lanes fell behind in: a
   // single-element operation moves one element per request, everything else a word.
   assign pad_step = mem_is_single_element_operation
@@ -1141,9 +1155,14 @@ module spatz_vlsu
       mem_max_elements[port]    = max_elements;
       // In burst mode the lanes are deliberately unequal (port 0 owns everything) and
       // the burst's own dummies keep the buffers level, so nothing is owed here.
+      // A word operation owes whole requests, so both shares are rounded up to words
+      // first; a single-element operation already moves one element per request.
       pad_init[port] = mem_use_port0_burst
                      ? '0
-                     : (idx_width(ELENB+1))'(mem_max_elements[0] - mem_max_elements[port]);
+                     : mem_is_single_element_operation
+                     ? (idx_width(ELENB+1))'(mem_max_elements[0] - mem_max_elements[port])
+                     : (idx_width(ELENB+1))'(round_up_word(mem_max_elements[0]) -
+                                             round_up_word(mem_max_elements[port]));
 
       // How much of this port's share is still outstanding, in bytes and in whole words.
       mem_remaining_bytes[port] = max_elements - mem_counter_q[port];
@@ -1450,7 +1469,7 @@ module spatz_vlsu
         // that port's lanes, commit_counter advanced without a matching ROB
         // pop, and the load committed while responses were in flight.
         // commit_finished_q is the authoritative per-FU "delivered its quota".
-        vrf_req_valid_d = &(rob_rvalid | commit_finished_q) && !(&commit_finished_q) && (commit_insn_q.vm || v0_t_read_done);
+        vrf_req_valid_d = &(rob_dvalid | commit_finished_q) && !(&commit_finished_q) && (commit_insn_q.vm || v0_t_read_done);
         for (int unsigned port = 0; port < NrMemPorts; port++) begin
           automatic logic [63:0] data = rob_rdata[port];
 
@@ -1475,7 +1494,7 @@ module spatz_vlsu
             endcase
 
           // Pop stored element and free space in buffer
-          rob_pop[port] = rob_rvalid[port] && vrf_req_valid_d && vrf_req_ready_d && commit_counter_en[port];
+          rob_pop[port] = rob_dvalid[port] && vrf_req_valid_d && vrf_req_ready_d && commit_counter_en[port];
 
           // Shift data to correct position if we have a strided memory access
           if (commit_insn_q.is_strided || commit_insn_q.is_indexed)
@@ -1543,6 +1562,10 @@ module spatz_vlsu
         // never fires). While still in RunningStore every ROB entry is store
         // data (load issue is RunningLoad-gated below), so draining is safe.
         if (state_q == VLSU_RunningStore && !rob_empty[port])
+          rob_pop[port] = 1'b1;
+        // A dummy left at the head by an earlier operation (a pad, a remainder or a final
+        // burst row) is discarded here; the commit above consumes only real beats.
+        if (rob_dhead[port])
           rob_pop[port] = 1'b1;
         // A lane that has issued everything it owes still takes dummy ids until it has
         // allocated as many as lane 0, so the buffers stay level for the next burst.
@@ -1617,7 +1640,8 @@ module spatz_vlsu
       for (int unsigned port = 0; port < NrMemPorts; port++) begin
         vm_strb[port] = vm_wbe_store[port];
         // Read element from buffer and execute memory request
-        if (mem_operation_valid[port]) begin
+        // A dummy head is not store data: discard it before issuing.
+        if (mem_operation_valid[port] && !rob_dhead[port]) begin
           automatic logic [63:0] data = rob_rdata[port];
 
           // Shift data to lsb if we have a strided or indexed memory access
@@ -1751,7 +1775,7 @@ module spatz_vlsu
             mem_req_strb[port] = store_strb[port] & (commit_insn_q.vm ? {ELENB{1'b1}} : vm_masking[mem_slice_base + port*ELENB +: ELENB]);
           end
         end else begin
-          // Clear empty buffer id requests
+          // Clear empty buffer id requests, and a dummy head (see above)
           if (!rob_empty[port])
             rob_pop[port] = 1'b1;
         end
