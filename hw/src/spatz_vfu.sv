@@ -1842,6 +1842,9 @@ assign vfcmp_result_accepted = result_tag.is_cmp && &(result_valid | ~pending_re
         .op_mod_i      (fpu_op_mode_q                                          ),
         .tag_i         (input_tag_q                                            ),
         .simd_mask_i   ('1                                                     ),
+        // PACE is not instantiated (no PACE formats configured)
+        .pace_param_i  ('0                                                     ),
+        .pace_mode_i   ('0                                                     ),
         .rnd_mode_i    (rm_q                                                   ),
         .result_o      (fpu_result[fpu*ELEN +: ELEN]                           ),
         .out_valid_o   (int_fpu_result_valid                                   ),
