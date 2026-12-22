@@ -482,7 +482,17 @@ module spatz_vfu
   // next VRF word whenever the FPU input backpressured mid-reduction,
   // silently dropping words from the accumulation (seen as wrong totals on
   // multi-word reduction groups).
+  // A one-entry queue (reduction_nq) sits behind the presented op so that
+  // `reduction_can_fire` depends on registered state only: deriving it from
+  // the acceptance closed a combinational loop result_ready -> FU out_ready
+  // -> FU in_ready -> acceptance -> can_fire -> result_ready. A fire in the
+  // cycle the presented op is accepted still goes straight to the FU.
   logic reduction_op_fire, reduction_op_accepted, reduction_can_fire;
+  logic reduction_present_free, reduction_load_present;
+  logic reduction_nvalid_q, reduction_nvalid_d;
+  vrf_data_t [$clog2(N_FU)-1:0] reduction_nq, reduction_present_d;
+  // Youngest fired op: the FSM's running value.
+  vrf_data_t [$clog2(N_FU)-1:0] reduction_last;
   // Absorb: a reduction result arrived while an op is still waiting for the
   // FU input. The result must leave the FU output (else its backpressure
   // blocks the acceptance and the FSM deadlocks); fold it into the waiting
@@ -500,7 +510,9 @@ module spatz_vfu
   logic [2:0]      red_hold_cnt_q, red_hold_cnt_d;
   `FF(red_hold_q, red_hold_d, '0)
   `FF(red_hold_cnt_q, red_hold_cnt_d, '0)
-  `FFL(reduction_q, reduction_d, reduction_op_fire, '0)
+  `FFL(reduction_q, reduction_present_d, reduction_load_present, '0)
+  `FFL(reduction_nq, reduction_d, reduction_op_fire && !reduction_present_free, '0)
+  `FF(reduction_nvalid_q, reduction_nvalid_d, 1'b0)
   elen_t reduction_neutral_value;
 
   // IPU results
@@ -710,14 +722,25 @@ module spatz_vfu
 
 
   // Are the reduction operands ready?
-  // Presented-flag: set on fire, cleared on acceptance, held otherwise.
-  `FFL(reduction_operand_ready_q, reduction_op_fire,
-       reduction_op_fire || reduction_op_accepted, 1'b0)
-  assign reduction_op_accepted = reduction_operand_ready_q &&
-                                 &(in_ready | ~valid_operations);
-  assign reduction_can_fire    = !reduction_operand_ready_q ||
-                                 reduction_op_accepted;
-  assign reduction_op_fire     = reduction_operand_ready_d && reduction_can_fire;
+  // Presented-flag: set when an op is loaded (fired straight in, or moved up
+  // from the queue), cleared on acceptance, held otherwise.
+  `FFL(reduction_operand_ready_q, reduction_load_present,
+       reduction_load_present || reduction_op_accepted, 1'b0)
+  assign reduction_op_accepted  = reduction_operand_ready_q &&
+                                  &(in_ready | ~valid_operations);
+  assign reduction_present_free = !reduction_operand_ready_q || reduction_op_accepted;
+  assign reduction_can_fire     = !reduction_nvalid_q;
+  assign reduction_op_fire      = reduction_operand_ready_d && reduction_can_fire;
+  // The queued op moves up first; a fire meanwhile is blocked by can_fire.
+  assign reduction_load_present = reduction_present_free &&
+                                  (reduction_nvalid_q || reduction_op_fire);
+  assign reduction_present_d    = reduction_nvalid_q ? reduction_nq : reduction_d;
+  assign reduction_last         = reduction_nvalid_q ? reduction_nq : reduction_q;
+  always_comb begin
+    reduction_nvalid_d = reduction_nvalid_q;
+    if (reduction_op_fire && !reduction_present_free) reduction_nvalid_d = 1'b1;
+    else if (reduction_nvalid_q && reduction_present_free) reduction_nvalid_d = 1'b0;
+  end
 
   // Do we need to request reduction operands?
   logic [1:0] reduction_operand_request;
@@ -811,7 +834,7 @@ module spatz_vfu
     result_buf_tag_d = result_buf_tag_q;
 
     // No operands
-    reduction_d               = reduction_q;
+    reduction_d               = reduction_last;
     reduction_operand_ready_d = 1'b0;
     red_hold_d                = red_hold_q;
     red_hold_cnt_d            = red_hold_cnt_q;
@@ -992,7 +1015,7 @@ module spatz_vfu
           // result_ready and must not be latched here.
           reduction_d[0] = (red_hold_cnt_q != 0) ? red_hold_q[0].data :
                            (result_valid && result_tag.reduction) ? result :
-                           spatz_req.op inside {VFMINMAX, VAND, VOR, VMAX, VMAXU, VMIN, VMINU} ? reduction_q[0] : '0;
+                           spatz_req.op inside {VFMINMAX, VAND, VOR, VMAX, VMAXU, VMIN, VMINU} ? reduction_last[0] : '0;
           if ((N_IPU>0) && ~is_fpu_insn) begin
             // If IPU is used and if the DLEN < VRF word size, select the chunk
             reduction_d[1] = (VRFWordWidth==N_IPU*ELEN) ? $unsigned(reduction_vector_data) :
@@ -1049,8 +1072,8 @@ module spatz_vfu
           // A fold candidate: a live reduction result, else the oldest held
           // one (the hold drains here; it must be empty before the exit).
           reduction_d[0] = (result_valid && result_tag.reduction) ? $unsigned(result) :
-                           (red_hold_cnt_q != 0) ? red_hold_q[0].data : reduction_q[0];
-          reduction_d[1] = result_buf_valid_q ? $unsigned(result_buf_q) :  reduction_q[1];
+                           (red_hold_cnt_q != 0) ? red_hold_q[0].data : reduction_last[0];
+          reduction_d[1] = result_buf_valid_q ? $unsigned(result_buf_q) :  reduction_last[1];
         `endif
         lat_count_d = (result_valid[0] || (red_hold_cnt_q != 0)) ? '0 : lat_count_q + 1;
 
