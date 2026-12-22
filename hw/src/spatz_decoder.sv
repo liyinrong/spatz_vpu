@@ -921,6 +921,8 @@ module spatz_decoder
         riscv_instr::VMV_X_S: begin
           automatic vreg_t arith_s2 = decoder_req_i.instr[24:20];
           automatic vreg_t arith_d  = decoder_req_i.instr[11:7];
+          // Never masked; keep it out of the v0 hazard tracking
+          spatz_req.op_arith.vm = 1'b1;
 
           spatz_req.op                 = VADD;
           spatz_req.ex_unit            = VFU;
@@ -1482,6 +1484,8 @@ module spatz_decoder
           if (spatz_pkg::FPU) begin
             automatic vreg_t arith_s2 = decoder_req_i.instr[24:20];
             automatic vreg_t arith_d  = decoder_req_i.instr[11:7];
+            // Never masked; keep it out of the v0 hazard tracking
+            spatz_req.op_arith.vm = 1'b1;
 
             spatz_req.op                 = VADD;
             spatz_req.ex_unit            = VFU;
