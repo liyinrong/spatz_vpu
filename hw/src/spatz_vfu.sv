@@ -1660,9 +1660,15 @@ assign vfcmp_result_accepted = result_tag.is_cmp && &(result_valid | ~pending_re
         ipu_result_tag_d   = '0;
       end
 
-      // Store results
+      // Store results. A scalar operation runs on IPU 0 only (operation_valid_i
+      // above), so the other IPUs never return a result for it.
+      // Hold the IPUs while the slot still has a result the VRF has not taken
+      // (result_ready clears the register this cycle); storing anyway would
+      // overwrite it and leave the slot pointer out of step for good.
       int_ipu_result_ready = '0;
-      if (&int_ipu_result_valid) begin
+      if ((result_ready || !(|ipu_result_valid_q[ipu_result_pnt_q*ELENB*N_IPU +: ELENB*N_IPU])) &&
+          (&int_ipu_result_valid ||
+           (int_ipu_result_tag[0].wb && &int_ipu_result_valid[0 +: ELENB]))) begin
         ipu_result_d[ipu_result_pnt_q*ELEN*N_IPU +: ELEN*N_IPU]         = int_ipu_result;
         ipu_result_valid_d[ipu_result_pnt_q*ELENB*N_IPU +: ELENB*N_IPU] = int_ipu_result_valid;
         ipu_result_tag_d                                                = int_ipu_result_tag[0];
